@@ -4,8 +4,11 @@ import collections
 import functools
 import logging
 import math
+import os as _os
 import pickle
 import random
+
+import numpy as _np
 
 import dials.extensions
 from dials.algorithms.integration import TimingInfo, processor
@@ -47,6 +50,41 @@ from dials_algorithms_integration_integrator_ext import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Dump intermediate h5 files for test fixture generation.
+# Set DIALS_INTEGRATION_DUMP_DIR=/some/path to enable
+
+_DUMP_DIR = _os.environ.get("DIALS_INTEGRATION_DUMP_DIR")
+
+
+def _flex_to_numpy(data):
+    """Convert flex array to numpy array for h5 storage."""
+    if hasattr(data, "parts"):
+        parts = data.parts()
+        cols = [_np.array(list(p)) for p in parts]
+        return _np.column_stack(cols) if len(cols) > 1 else cols[0]
+    return _np.array(list(data))
+
+
+def _dump_cols(grp, refl, cols):
+    """Write named reflection-table columns into an open h5 group."""
+    for c in cols:
+        if c in refl:
+            grp.create_dataset(c, data=_flex_to_numpy(refl[c]))
+
+
+def _pixel_sums(sbox_list, mask_val):
+    """Sum shoebox pixel values in regions matching mask_val, per reflection."""
+    result = flex.double(len(sbox_list), 0)
+    for i in range(len(sbox_list)):
+        d = sbox_list[i].data.as_1d()
+        m = sbox_list[i].mask.as_1d()
+        sel = (m & mask_val) == mask_val
+        result[i] = flex.sum(d.select(sel))
+    return result
+
+
+# ── end dump helpers ──
 
 __all__ = [
     "Executor",
@@ -466,9 +504,41 @@ def _initialize_rotation(experiments, params, reflections):
     # Compute some reflection properties
     reflections.compute_zeta_multi(experiments)
     reflections.compute_d(experiments)
+
+    # Snapshot geometry columns before compute_bbox for bbox_stage.h5.
+    _bbox_cols = [
+        "miller_index",
+        "id",
+        "s1",
+        "xyzcal.mm",
+        "xyzcal.px",
+        "panel",
+        "d",
+        "zeta",
+        "flags",
+    ]
+    if _DUMP_DIR:
+        import h5py
+
+        _bbox_before = {
+            c: reflections[c].deep_copy() for c in _bbox_cols if c in reflections
+        }
+
     reflections.compute_bbox(
         experiments, sigma_b_multiplier=params.profile.sigma_b_multiplier
     )
+
+    # Dump bbox_stage.h5 (before/after bounding boxes + geometry) and indexed.expt.
+    if _DUMP_DIR:
+        _os.makedirs(_DUMP_DIR, exist_ok=True)
+        with h5py.File(_os.path.join(_DUMP_DIR, "bbox_stage.h5"), "w") as f:
+            bg = f.create_group("before")
+            for c, v in _bbox_before.items():
+                bg.create_dataset(c, data=_flex_to_numpy(v))
+            ag = f.create_group("after")
+            _dump_cols(ag, reflections, _bbox_cols + ["bbox"])
+        experiments.as_file(_os.path.join(_DUMP_DIR, "indexed.expt"))
+        logger.info("Dumped bbox_stage.h5 + indexed.expt → %s", _DUMP_DIR)
 
     # Filter the reflections by zeta
     mask = flex.abs(reflections["zeta"]) < params.filter.min_zeta
@@ -840,6 +910,7 @@ class IntegratorExecutor(Executor):
         self.overlaps = None
         self.profile_fitter = profile_fitter
         self.valid_foreground_threshold = valid_foreground_threshold
+        self._dump_done = False  # only dump h5 files once (first frame processed)
         super().__init__()
 
     def initialize(self, frame0, frame1, reflections):
@@ -917,12 +988,99 @@ class IntegratorExecutor(Executor):
         )
 
         # Process the data
+
+        # Snapshot foreground/background pixel counts and sums before compute_background.
+        _fg_mask = MaskCode.Valid | MaskCode.Foreground
+        _bg_mask = MaskCode.Valid | MaskCode.Background
+        if _DUMP_DIR and not self._dump_done:
+            import h5py
+
+            _bg_before_n_fg = sbox.count_mask_values(_fg_mask)
+            _bg_before_n_bg = sbox.count_mask_values(_bg_mask)
+            _bg_before_fg_sum = _pixel_sums(sbox, _fg_mask)
+            _bg_before_bg_sum = _pixel_sums(sbox, _bg_mask)
+
         reflections.compute_background(self.experiments)
         reflections.compute_centroid(self.experiments)
+
+        # Dump background_stage.h5 (before/after foreground/background pixel sums).
+        if _DUMP_DIR and not self._dump_done:
+            _bg_after_n_fg = sbox.count_mask_values(_fg_mask)
+            _bg_after_n_bg = sbox.count_mask_values(_bg_mask)
+            _bg_after_n_bg_used = sbox.count_mask_values(
+                MaskCode.Valid | MaskCode.Background | MaskCode.BackgroundUsed
+            )
+            _bg_after_fg_sum = _pixel_sums(sbox, _fg_mask)
+            _bg_after_bg_sum = _pixel_sums(sbox, _bg_mask)
+            _os.makedirs(_DUMP_DIR, exist_ok=True)
+            _pid = _os.getpid()
+            with h5py.File(
+                _os.path.join(_DUMP_DIR, f"background_stage_{_pid}.h5"), "w"
+            ) as f:
+                bf = f.create_group("before")
+                bf.create_dataset("n_foreground", data=_flex_to_numpy(_bg_before_n_fg))
+                bf.create_dataset("n_background", data=_flex_to_numpy(_bg_before_n_bg))
+                bf.create_dataset(
+                    "foreground_pixel_sum", data=_flex_to_numpy(_bg_before_fg_sum)
+                )
+                bf.create_dataset(
+                    "background_pixel_sum", data=_flex_to_numpy(_bg_before_bg_sum)
+                )
+                _dump_cols(bf, reflections, ["id", "miller_index", "bbox", "panel"])
+                af = f.create_group("after")
+                af.create_dataset("n_foreground", data=_flex_to_numpy(_bg_after_n_fg))
+                af.create_dataset("n_background", data=_flex_to_numpy(_bg_after_n_bg))
+                af.create_dataset(
+                    "n_background_used", data=_flex_to_numpy(_bg_after_n_bg_used)
+                )
+                af.create_dataset(
+                    "foreground_pixel_sum", data=_flex_to_numpy(_bg_after_fg_sum)
+                )
+                af.create_dataset(
+                    "background_pixel_sum", data=_flex_to_numpy(_bg_after_bg_sum)
+                )
+                _dump_cols(af, reflections, ["id", "miller_index", "bbox", "panel"])
+            logger.info("Dumped background_stage_%d.h5 → %s", _pid, _DUMP_DIR)
+
+        # Snapshot pixel counts before compute_summed_intensity for summation_stage.h5.
+        if _DUMP_DIR and not self._dump_done:
+            _sum_before_n_fg = sbox.count_mask_values(_fg_mask)
+            _sum_before_n_bg_used = sbox.count_mask_values(
+                MaskCode.Valid | MaskCode.Background | MaskCode.BackgroundUsed
+            )
 
         reflections.compute_summed_intensity()
         if self.profile_fitter:
             reflections.compute_fitted_intensity(self.profile_fitter)
+
+        # Dump summation_stage.h5 (before/after intensities, variances, backgrounds).
+        if _DUMP_DIR and not self._dump_done:
+            with h5py.File(
+                _os.path.join(_DUMP_DIR, f"summation_stage_{_pid}.h5"), "w"
+            ) as f:
+                bf = f.create_group("before")
+                bf.create_dataset("n_foreground", data=_flex_to_numpy(_sum_before_n_fg))
+                bf.create_dataset(
+                    "n_background_used", data=_flex_to_numpy(_sum_before_n_bg_used)
+                )
+                _dump_cols(bf, reflections, ["id", "miller_index", "bbox", "panel"])
+                af = f.create_group("after")
+                _dump_cols(
+                    af,
+                    reflections,
+                    [
+                        "id",
+                        "miller_index",
+                        "bbox",
+                        "panel",
+                        "intensity.sum.value",
+                        "intensity.sum.variance",
+                        "background.sum.value",
+                        "background.sum.variance",
+                    ],
+                )
+            logger.info("Dumped summation_stage_%d.h5 → %s", _pid, _DUMP_DIR)
+            self._dump_done = True
 
         # Compute the number of background/foreground pixels
         reflections["num_pixels.valid"] = sbox.count_mask_values(MaskCode.Valid)
