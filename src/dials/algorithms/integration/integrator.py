@@ -1023,16 +1023,50 @@ class IntegratorExecutor(Executor):
                 for c in ("id", "miller_index", "bbox", "panel")
                 if c in reflections
             }
+            # Profile geometry: n_sigma × σ_b/σ_m gives the bbox half-widths (radians)
+            _prof = self.experiments[0].profile
+            _n_sigma = _prof.n_sigma()
+            _delta_b = _n_sigma * _prof.sigma_b(deg=False)
+            _delta_m = _n_sigma * _prof.sigma_m(deg=False)
+
+            # Raw panel-0 pixel data for this frame
+            _image_np = (
+                self.experiments[0]
+                .imageset.get_raw_data(frame)[0]
+                .as_numpy_array()
+                .astype(_np.uint16)
+            )
+
+            # Reflection indices whose z-range [z0, z1) covers this frame
+            _bbox_col = reflections["bbox"]
+            _refl_indices = _np.array(
+                [
+                    i
+                    for i in range(len(reflections))
+                    if _bbox_col[i][4] <= frame < _bbox_col[i][5]
+                ],
+                dtype=_np.int64,
+            )
+
+            _bg_before_path = _os.path.join(_DUMP_DIR, f"background_before_{_pid}.h5")
             _dump_h5(
-                _os.path.join(_DUMP_DIR, f"background_before_{_pid}.h5"),
+                _bg_before_path,
                 {
-                    "n_foreground": _bg_before_n_fg,
-                    "n_background": _bg_before_n_bg,
+                    "n_foreground": _bg_before_n_fg.as_double(),
+                    "n_background": _bg_before_n_bg.as_double(),
                     "foreground_pixel_sum": _bg_before_fg_sum,
                     "background_pixel_sum": _bg_before_bg_sum,
                     **_id_cols,
                 },
             )
+            import h5py as _h5py
+
+            with _h5py.File(_bg_before_path, "a") as _f:
+                _f.attrs["image_num"] = int(frame)
+                _f.attrs["delta_b"] = float(_delta_b)
+                _f.attrs["delta_m"] = float(_delta_m)
+                _f.create_dataset("/image_data", data=_image_np)
+                _f.create_dataset("/reflection_indices", data=_refl_indices)
             _dump_h5(
                 _os.path.join(_DUMP_DIR, f"background_after_{_pid}.h5"),
                 {
