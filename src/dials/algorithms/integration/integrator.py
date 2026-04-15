@@ -51,8 +51,8 @@ from dials_algorithms_integration_integrator_ext import (
 
 logger = logging.getLogger(__name__)
 
-# Dump intermediate h5 files for test fixture generation.
-# Set DIALS_INTEGRATION_DUMP_DIR=/some/path to enable
+# Dump intermediate .h5 files for test fixture generation.
+# Set DIALS_INTEGRATION_DUMP_DIR=/some/path to enable.
 
 _DUMP_DIR = _os.environ.get("DIALS_INTEGRATION_DUMP_DIR")
 
@@ -66,11 +66,14 @@ def _flex_to_numpy(data):
     return _np.array(list(data))
 
 
-def _dump_cols(grp, refl, cols):
-    """Write named reflection-table columns into an open h5 group."""
-    for c in cols:
-        if c in refl:
-            grp.create_dataset(c, data=_flex_to_numpy(refl[c]))
+def _dump_h5(path, cols_dict):
+    """Write a dict of {name: flex_array} as a .h5 file under dials/processing/group_0."""
+    import h5py
+
+    with h5py.File(path, "w") as f:
+        grp = f.create_group("dials/processing/group_0")
+        for name, arr in cols_dict.items():
+            grp.create_dataset(name, data=_flex_to_numpy(arr))
 
 
 def _pixel_sums(sbox_list, mask_val):
@@ -505,7 +508,7 @@ def _initialize_rotation(experiments, params, reflections):
     reflections.compute_zeta_multi(experiments)
     reflections.compute_d(experiments)
 
-    # Snapshot geometry columns before compute_bbox for bbox_stage.h5.
+    # Snapshot geometry columns before compute_bbox for bbox_before.h5.
     _bbox_cols = [
         "miller_index",
         "id",
@@ -518,27 +521,30 @@ def _initialize_rotation(experiments, params, reflections):
         "flags",
     ]
     if _DUMP_DIR:
-        import h5py
-
         _bbox_before = {
             c: reflections[c].deep_copy() for c in _bbox_cols if c in reflections
         }
+
+    prof = experiments[0].profile
+    # print(f"DUMP: sigma_b={prof.sigma_b()}, sigma_m={prof.sigma_m()}, n_sigma={prof.n_sigma()}")
+    print(
+        f"DUMP: sigma_b={prof.sigma_b(deg=False)}, sigma_m={prof.sigma_m(deg=False)}, n_sigma={prof.n_sigma()}"
+    )
 
     reflections.compute_bbox(
         experiments, sigma_b_multiplier=params.profile.sigma_b_multiplier
     )
 
-    # Dump bbox_stage.h5 (before/after bounding boxes + geometry) and indexed.expt.
+    # Dump bbox before/after .h5 files and indexed.expt.
     if _DUMP_DIR:
         _os.makedirs(_DUMP_DIR, exist_ok=True)
-        with h5py.File(_os.path.join(_DUMP_DIR, "bbox_stage.h5"), "w") as f:
-            bg = f.create_group("before")
-            for c, v in _bbox_before.items():
-                bg.create_dataset(c, data=_flex_to_numpy(v))
-            ag = f.create_group("after")
-            _dump_cols(ag, reflections, _bbox_cols + ["bbox"])
+        _dump_h5(_os.path.join(_DUMP_DIR, "bbox_before.h5"), _bbox_before)
+        _dump_h5(
+            _os.path.join(_DUMP_DIR, "bbox_after.h5"),
+            {c: reflections[c] for c in _bbox_cols + ["bbox"] if c in reflections},
+        )
         experiments.as_file(_os.path.join(_DUMP_DIR, "indexed.expt"))
-        logger.info("Dumped bbox_stage.h5 + indexed.expt → %s", _DUMP_DIR)
+        logger.info("Dumped bbox_before/after.h5 + indexed.expt → %s", _DUMP_DIR)
 
     # Filter the reflections by zeta
     mask = flex.abs(reflections["zeta"]) < params.filter.min_zeta
@@ -993,8 +999,6 @@ class IntegratorExecutor(Executor):
         _fg_mask = MaskCode.Valid | MaskCode.Foreground
         _bg_mask = MaskCode.Valid | MaskCode.Background
         if _DUMP_DIR and not self._dump_done:
-            import h5py
-
             _bg_before_n_fg = sbox.count_mask_values(_fg_mask)
             _bg_before_n_bg = sbox.count_mask_values(_bg_mask)
             _bg_before_fg_sum = _pixel_sums(sbox, _fg_mask)
@@ -1003,7 +1007,7 @@ class IntegratorExecutor(Executor):
         reflections.compute_background(self.experiments)
         reflections.compute_centroid(self.experiments)
 
-        # Dump background_stage.h5 (before/after foreground/background pixel sums).
+        # Dump background before/after .h5 files.
         if _DUMP_DIR and not self._dump_done:
             _bg_after_n_fg = sbox.count_mask_values(_fg_mask)
             _bg_after_n_bg = sbox.count_mask_values(_bg_mask)
@@ -1014,35 +1018,35 @@ class IntegratorExecutor(Executor):
             _bg_after_bg_sum = _pixel_sums(sbox, _bg_mask)
             _os.makedirs(_DUMP_DIR, exist_ok=True)
             _pid = _os.getpid()
-            with h5py.File(
-                _os.path.join(_DUMP_DIR, f"background_stage_{_pid}.h5"), "w"
-            ) as f:
-                bf = f.create_group("before")
-                bf.create_dataset("n_foreground", data=_flex_to_numpy(_bg_before_n_fg))
-                bf.create_dataset("n_background", data=_flex_to_numpy(_bg_before_n_bg))
-                bf.create_dataset(
-                    "foreground_pixel_sum", data=_flex_to_numpy(_bg_before_fg_sum)
-                )
-                bf.create_dataset(
-                    "background_pixel_sum", data=_flex_to_numpy(_bg_before_bg_sum)
-                )
-                _dump_cols(bf, reflections, ["id", "miller_index", "bbox", "panel"])
-                af = f.create_group("after")
-                af.create_dataset("n_foreground", data=_flex_to_numpy(_bg_after_n_fg))
-                af.create_dataset("n_background", data=_flex_to_numpy(_bg_after_n_bg))
-                af.create_dataset(
-                    "n_background_used", data=_flex_to_numpy(_bg_after_n_bg_used)
-                )
-                af.create_dataset(
-                    "foreground_pixel_sum", data=_flex_to_numpy(_bg_after_fg_sum)
-                )
-                af.create_dataset(
-                    "background_pixel_sum", data=_flex_to_numpy(_bg_after_bg_sum)
-                )
-                _dump_cols(af, reflections, ["id", "miller_index", "bbox", "panel"])
-            logger.info("Dumped background_stage_%d.h5 → %s", _pid, _DUMP_DIR)
+            _id_cols = {
+                c: reflections[c]
+                for c in ("id", "miller_index", "bbox", "panel")
+                if c in reflections
+            }
+            _dump_h5(
+                _os.path.join(_DUMP_DIR, f"background_before_{_pid}.h5"),
+                {
+                    "n_foreground": _bg_before_n_fg,
+                    "n_background": _bg_before_n_bg,
+                    "foreground_pixel_sum": _bg_before_fg_sum,
+                    "background_pixel_sum": _bg_before_bg_sum,
+                    **_id_cols,
+                },
+            )
+            _dump_h5(
+                _os.path.join(_DUMP_DIR, f"background_after_{_pid}.h5"),
+                {
+                    "n_foreground": _bg_after_n_fg,
+                    "n_background": _bg_after_n_bg,
+                    "n_background_used": _bg_after_n_bg_used,
+                    "foreground_pixel_sum": _bg_after_fg_sum,
+                    "background_pixel_sum": _bg_after_bg_sum,
+                    **_id_cols,
+                },
+            )
+            logger.info("Dumped background_before/after_%d.h5 → %s", _pid, _DUMP_DIR)
 
-        # Snapshot pixel counts before compute_summed_intensity for summation_stage.h5.
+        # Snapshot pixel counts before compute_summed_intensity.
         if _DUMP_DIR and not self._dump_done:
             _sum_before_n_fg = sbox.count_mask_values(_fg_mask)
             _sum_before_n_bg_used = sbox.count_mask_values(
@@ -1053,33 +1057,35 @@ class IntegratorExecutor(Executor):
         if self.profile_fitter:
             reflections.compute_fitted_intensity(self.profile_fitter)
 
-        # Dump summation_stage.h5 (before/after intensities, variances, backgrounds).
+        # Dump summation before/after .h5 files.
         if _DUMP_DIR and not self._dump_done:
-            with h5py.File(
-                _os.path.join(_DUMP_DIR, f"summation_stage_{_pid}.h5"), "w"
-            ) as f:
-                bf = f.create_group("before")
-                bf.create_dataset("n_foreground", data=_flex_to_numpy(_sum_before_n_fg))
-                bf.create_dataset(
-                    "n_background_used", data=_flex_to_numpy(_sum_before_n_bg_used)
-                )
-                _dump_cols(bf, reflections, ["id", "miller_index", "bbox", "panel"])
-                af = f.create_group("after")
-                _dump_cols(
-                    af,
-                    reflections,
-                    [
-                        "id",
-                        "miller_index",
-                        "bbox",
-                        "panel",
-                        "intensity.sum.value",
-                        "intensity.sum.variance",
-                        "background.sum.value",
-                        "background.sum.variance",
-                    ],
-                )
-            logger.info("Dumped summation_stage_%d.h5 → %s", _pid, _DUMP_DIR)
+            _dump_h5(
+                _os.path.join(_DUMP_DIR, f"summation_before_{_pid}.h5"),
+                {
+                    "n_foreground": _sum_before_n_fg,
+                    "n_background_used": _sum_before_n_bg_used,
+                    **{
+                        c: reflections[c]
+                        for c in ("id", "miller_index", "bbox", "panel")
+                        if c in reflections
+                    },
+                },
+            )
+            _sum_after_cols = [
+                "id",
+                "miller_index",
+                "bbox",
+                "panel",
+                "intensity.sum.value",
+                "intensity.sum.variance",
+                "background.sum.value",
+                "background.sum.variance",
+            ]
+            _dump_h5(
+                _os.path.join(_DUMP_DIR, f"summation_after_{_pid}.h5"),
+                {c: reflections[c] for c in _sum_after_cols if c in reflections},
+            )
+            logger.info("Dumped summation_before/after_%d.h5 → %s", _pid, _DUMP_DIR)
             self._dump_done = True
 
         # Compute the number of background/foreground pixels
