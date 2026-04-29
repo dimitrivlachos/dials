@@ -93,8 +93,11 @@ def install_micromamba(python, cmake):
     """Download and install Micromamba"""
     if sys.platform.startswith("linux"):
         conda_platform = "linux"
-        conda_arch = "linux-64"
         member = "bin/micromamba"
+        if platform.machine() == "aarch64":
+            conda_arch = "linux-aarch64"
+        else:
+            conda_arch = "linux-64"
     elif sys.platform == "darwin":
         conda_platform = "macos"
         member = "bin/micromamba"
@@ -177,10 +180,11 @@ def install_micromamba(python, cmake):
     if cmake:
         extra_deps = [
             "cctbx-base=" + _prebuilt_cctbx_base,
-            "pycbf",
             "cmake",
             "pre-commit",
         ]
+        if conda_arch != "linux-aarch64":
+            extra_deps.append("pycbf")
         if _prebuilt_cctbx_base == "2024.7":
             # Known minor incompatibility causes this to otherwise be removed
             extra_deps.append("libboost-python-devel")
