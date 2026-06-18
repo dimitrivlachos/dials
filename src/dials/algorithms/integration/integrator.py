@@ -58,7 +58,9 @@ _DUMP_DIR = _os.environ.get("DIALS_INTEGRATION_DUMP_DIR")
 
 
 def _flex_to_numpy(data):
-    """Convert flex array to numpy array for h5 storage."""
+    """Convert flex array or numpy array to numpy array for h5 storage."""
+    if isinstance(data, _np.ndarray):
+        return data
     if hasattr(data, "parts"):
         parts = data.parts()
         cols = [_np.array(list(p)) for p in parts]
@@ -76,15 +78,32 @@ def _dump_h5(path, cols_dict):
             grp.create_dataset(name, data=_flex_to_numpy(arr))
 
 
-def _pixel_sums(sbox_list, mask_val):
-    """Sum shoebox pixel values in regions matching mask_val, per reflection."""
-    result = flex.double(len(sbox_list), 0)
-    for i in range(len(sbox_list)):
-        d = sbox_list[i].data.as_1d()
-        m = sbox_list[i].mask.as_1d()
+def _frame_pixel_stats(sbox_list, bbox_col, frame, mask_val):
+    """Pixel sum and count for a single z-slice per reflection.
+
+    Extracts the z-slice corresponding to *frame* from each shoebox and
+    accumulates pixels whose mask matches mask_val.  All reflections passed
+    here are expected to satisfy bbox[4] <= frame < bbox[5] (i.e. they cover
+    the frame), so no entries are silently skipped.
+
+    Returns (sums, counts) as float64 numpy arrays of length len(sbox_list).
+    """
+    n = len(sbox_list)
+    sums = _np.zeros(n, dtype=_np.float64)
+    counts = _np.zeros(n, dtype=_np.float64)
+    for i in range(n):
+        x0, x1, y0, y1, z0, z1 = bbox_col[i]
+        z_local = frame - z0
+        nx_box = x1 - x0
+        ny_box = y1 - y0
+        start = z_local * ny_box * nx_box
+        end = start + ny_box * nx_box
+        d = _np.array(sbox_list[i].data.as_1d())[start:end]
+        m = _np.array(sbox_list[i].mask.as_1d())[start:end]
         sel = (m & mask_val) == mask_val
-        result[i] = flex.sum(d.select(sel))
-    return result
+        counts[i] = int(sel.sum())
+        sums[i] = float(d[sel].sum())
+    return sums, counts
 
 
 # ── end dump helpers ──
@@ -521,16 +540,14 @@ def _initialize_rotation(experiments, params, reflections):
         "flags",
     ]
     if _DUMP_DIR:
+        # Tag each row with its position in the full table so that per-frame
+        # sub-tables produced by the processor can map back to global indices.
+        reflections["__orig_idx"] = flex.size_t(range(len(reflections)))
         _bbox_before = {
             c: reflections[c].deep_copy() for c in _bbox_cols if c in reflections
         }
 
-    prof = experiments[0].profile
-    # print(f"DUMP: sigma_b={prof.sigma_b()}, sigma_m={prof.sigma_m()}, n_sigma={prof.n_sigma()}")
-    print(
-        f"DUMP: sigma_b={prof.sigma_b(deg=False)}, sigma_m={prof.sigma_m(deg=False)}, n_sigma={prof.n_sigma()}"
-    )
-
+    # prof = experiments[0].profile
     reflections.compute_bbox(
         experiments, sigma_b_multiplier=params.profile.sigma_b_multiplier
     )
@@ -995,39 +1012,58 @@ class IntegratorExecutor(Executor):
 
         # Process the data
 
-        # Snapshot foreground/background pixel counts and sums before compute_background.
+        # Per-frame pixel sums/counts before compute_background.
+        # process() is called with completing reflections (frame == bbox[5]-1),
+        # so every shoebox's last z-slice is for this specific image.
         _fg_mask = MaskCode.Valid | MaskCode.Foreground
         _bg_mask = MaskCode.Valid | MaskCode.Background
         if _DUMP_DIR and not self._dump_done:
-            _bg_before_n_fg = sbox.count_mask_values(_fg_mask)
-            _bg_before_n_bg = sbox.count_mask_values(_bg_mask)
-            _bg_before_fg_sum = _pixel_sums(sbox, _fg_mask)
-            _bg_before_bg_sum = _pixel_sums(sbox, _bg_mask)
+            _bbox_col = reflections["bbox"]
+            _bg_before_fg_sums, _bg_before_fg_counts = _frame_pixel_stats(
+                sbox, _bbox_col, frame, _fg_mask
+            )
+            _bg_before_bg_sums, _bg_before_bg_counts = _frame_pixel_stats(
+                sbox, _bbox_col, frame, _bg_mask
+            )
 
         reflections.compute_background(self.experiments)
         reflections.compute_centroid(self.experiments)
 
-        # Dump background before/after .h5 files.
+        # Dump background before/after .h5 files (per-frame z-slice only).
         if _DUMP_DIR and not self._dump_done:
-            _bg_after_n_fg = sbox.count_mask_values(_fg_mask)
-            _bg_after_n_bg = sbox.count_mask_values(_bg_mask)
-            _bg_after_n_bg_used = sbox.count_mask_values(
-                MaskCode.Valid | MaskCode.Background | MaskCode.BackgroundUsed
+            _bg_after_fg_sums, _bg_after_fg_counts = _frame_pixel_stats(
+                sbox, _bbox_col, frame, _fg_mask
             )
-            _bg_after_fg_sum = _pixel_sums(sbox, _fg_mask)
-            _bg_after_bg_sum = _pixel_sums(sbox, _bg_mask)
+            _bg_after_bg_sums, _bg_after_bg_counts = _frame_pixel_stats(
+                sbox, _bbox_col, frame, _bg_mask
+            )
+            _, _bg_after_bgused_counts = _frame_pixel_stats(
+                sbox,
+                _bbox_col,
+                frame,
+                MaskCode.Valid | MaskCode.Background | MaskCode.BackgroundUsed,
+            )
             _os.makedirs(_DUMP_DIR, exist_ok=True)
             _pid = _os.getpid()
+
+            # Global row indices: __orig_idx is added in _initialize_rotation so
+            # that the completing sub-table can be mapped back to bbox_after.h5.
+            if "__orig_idx" in reflections:
+                _global_indices = _np.array(
+                    list(reflections["__orig_idx"]), dtype=_np.int64
+                )
+            else:
+                _global_indices = _np.arange(len(reflections), dtype=_np.int64)
+
             _id_cols = {
                 c: reflections[c]
                 for c in ("id", "miller_index", "bbox", "panel")
                 if c in reflections
             }
-            # Profile geometry: n_sigma × σ_b/σ_m gives the bbox half-widths (radians)
+            # Profile geometry: n_sigma × σ_b/σ_m gives the bbox half-widths
             _prof = self.experiments[0].profile
-            _n_sigma = _prof.n_sigma()
-            _delta_b = _n_sigma * _prof.sigma_b(deg=False)
-            _delta_m = _n_sigma * _prof.sigma_m(deg=False)
+            _delta_b = _prof.n_sigma() * _prof.sigma_b(deg=False)
+            _delta_m = _prof.n_sigma() * _prof.sigma_m(deg=False)
 
             # Raw panel-0 pixel data for this frame
             _image_np = (
@@ -1037,54 +1073,52 @@ class IntegratorExecutor(Executor):
                 .astype(_np.uint16)
             )
 
-            # Reflection indices whose z-range [z0, z1) covers this frame
-            _bbox_col = reflections["bbox"]
-            _refl_indices = _np.array(
-                [
-                    i
-                    for i in range(len(reflections))
-                    if _bbox_col[i][4] <= frame < _bbox_col[i][5]
-                ],
-                dtype=_np.int64,
+            _bg_path = _os.path.join(
+                _DUMP_DIR, f"background_frame_{frame:04d}_{_pid}.h5"
             )
-
-            _bg_before_path = _os.path.join(_DUMP_DIR, f"background_before_{_pid}.h5")
             _dump_h5(
-                _bg_before_path,
+                _bg_path,
                 {
-                    "n_foreground": _bg_before_n_fg.as_double(),
-                    "n_background": _bg_before_n_bg.as_double(),
-                    "foreground_pixel_sum": _bg_before_fg_sum,
-                    "background_pixel_sum": _bg_before_bg_sum,
+                    "n_foreground": _bg_before_fg_counts,
+                    "n_background": _bg_before_bg_counts,
+                    "foreground_pixel_sum": _bg_before_fg_sums,
+                    "background_pixel_sum": _bg_before_bg_sums,
                     **_id_cols,
                 },
             )
             import h5py as _h5py
 
-            with _h5py.File(_bg_before_path, "a") as _f:
+            with _h5py.File(_bg_path, "a") as _f:
                 _f.attrs["image_num"] = int(frame)
                 _f.attrs["delta_b"] = float(_delta_b)
                 _f.attrs["delta_m"] = float(_delta_m)
                 _f.create_dataset("/image_data", data=_image_np)
-                _f.create_dataset("/reflection_indices", data=_refl_indices)
+                _f.create_dataset("/reflection_indices", data=_global_indices)
             _dump_h5(
-                _os.path.join(_DUMP_DIR, f"background_after_{_pid}.h5"),
+                _os.path.join(_DUMP_DIR, f"background_after_{frame:04d}_{_pid}.h5"),
                 {
-                    "n_foreground": _bg_after_n_fg,
-                    "n_background": _bg_after_n_bg,
-                    "n_background_used": _bg_after_n_bg_used,
-                    "foreground_pixel_sum": _bg_after_fg_sum,
-                    "background_pixel_sum": _bg_after_bg_sum,
+                    "n_foreground": _bg_after_fg_counts,
+                    "n_background": _bg_after_bg_counts,
+                    "n_background_used": _bg_after_bgused_counts,
+                    "foreground_pixel_sum": _bg_after_fg_sums,
+                    "background_pixel_sum": _bg_after_bg_sums,
                     **_id_cols,
                 },
             )
-            logger.info("Dumped background_before/after_%d.h5 → %s", _pid, _DUMP_DIR)
+            logger.info(
+                "Dumped background_frame_%04d/after_%d.h5 → %s", frame, _pid, _DUMP_DIR
+            )
 
-        # Snapshot pixel counts before compute_summed_intensity.
+        # Per-frame pixel counts before compute_summed_intensity.
         if _DUMP_DIR and not self._dump_done:
-            _sum_before_n_fg = sbox.count_mask_values(_fg_mask)
-            _sum_before_n_bg_used = sbox.count_mask_values(
-                MaskCode.Valid | MaskCode.Background | MaskCode.BackgroundUsed
+            _sum_before_fg_sums, _sum_before_fg_counts = _frame_pixel_stats(
+                sbox, _bbox_col, frame, _fg_mask
+            )
+            _, _sum_before_bgused_counts = _frame_pixel_stats(
+                sbox,
+                _bbox_col,
+                frame,
+                MaskCode.Valid | MaskCode.Background | MaskCode.BackgroundUsed,
             )
 
         reflections.compute_summed_intensity()
@@ -1094,10 +1128,10 @@ class IntegratorExecutor(Executor):
         # Dump summation before/after .h5 files.
         if _DUMP_DIR and not self._dump_done:
             _dump_h5(
-                _os.path.join(_DUMP_DIR, f"summation_before_{_pid}.h5"),
+                _os.path.join(_DUMP_DIR, f"summation_before_{frame:04d}_{_pid}.h5"),
                 {
-                    "n_foreground": _sum_before_n_fg,
-                    "n_background_used": _sum_before_n_bg_used,
+                    "n_foreground": _sum_before_fg_counts,
+                    "n_background_used": _sum_before_bgused_counts,
                     **{
                         c: reflections[c]
                         for c in ("id", "miller_index", "bbox", "panel")
@@ -1116,10 +1150,12 @@ class IntegratorExecutor(Executor):
                 "background.sum.variance",
             ]
             _dump_h5(
-                _os.path.join(_DUMP_DIR, f"summation_after_{_pid}.h5"),
+                _os.path.join(_DUMP_DIR, f"summation_after_{frame:04d}_{_pid}.h5"),
                 {c: reflections[c] for c in _sum_after_cols if c in reflections},
             )
-            logger.info("Dumped summation_before/after_%d.h5 → %s", _pid, _DUMP_DIR)
+            logger.info(
+                "Dumped summation_before/after_%04d_%d.h5 → %s", frame, _pid, _DUMP_DIR
+            )
             self._dump_done = True
 
         # Compute the number of background/foreground pixels
